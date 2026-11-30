@@ -4,7 +4,7 @@
 //! This helps find mutations that are more likely to catch weak tests.
 
 use crate::cli::AiProvider;
-use crate::mutation::{Mutation, MutationOperator, SourceLocation};
+use crate::mutation::{Mutation, MutationOperator};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -91,33 +91,25 @@ impl AiMutationSuggester {
                     if remaining.starts_with(&suggestion.original) {
                         let byte_end = byte_start + suggestion.original.len();
 
-                        return Some(Mutation {
-                            id: format!(
-                                "ai-{:x}",
-                                md5::compute(format!(
-                                    "{}:{}:{}",
-                                    file_path.display(),
-                                    suggestion.line,
-                                    suggestion.original
-                                ))
-                            ),
-                            location: SourceLocation {
-                                file: file_path.to_path_buf(),
-                                start_line: suggestion.line,
-                                start_col: suggestion.column,
-                                end_line: suggestion.line,
-                                end_col: suggestion.column + suggestion.original.len(),
-                                byte_start,
-                                byte_end,
-                            },
-                            operator: MutationOperator::AiSuggested,
-                            original: suggestion.original,
-                            mutated: suggestion.mutated.clone(),
-                            description: format!("AI: {}", suggestion.reason),
-                            replacements: vec![suggestion.mutated],
-                            ai_suggested: true,
-                            ai_confidence: Some(suggestion.confidence),
-                        });
+                        // Implements [MUTATION-ID]: the id comes from the same
+                        // fields as any mutation (file, line, column, original,
+                        // replacement); the `ai-` prefix keeps it apart from a
+                        // rule mutation at the same spot.
+                        let mut mutation = Mutation::new(
+                            file_path.to_path_buf(),
+                            byte_start,
+                            byte_end,
+                            suggestion.line,
+                            suggestion.column,
+                            suggestion.original,
+                            suggestion.mutated,
+                            MutationOperator::AiSuggested,
+                        );
+                        mutation.id = format!("ai-{}", mutation.id);
+                        mutation.description = format!("AI: {}", suggestion.reason);
+                        mutation.ai_suggested = true;
+                        mutation.ai_confidence = Some(suggestion.confidence);
+                        return Some(mutation);
                     }
                 }
                 break;
@@ -324,4 +316,67 @@ pub async fn suggest_mutations_for_files(
     }
 
     Ok(all_mutations)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = "bool f(int a, int b) => a > b && b > 0;\n";
+
+    fn suggestion(column: usize, original: &str, mutated: &str) -> MutationSuggestion {
+        MutationSuggestion {
+            line: 1,
+            column,
+            original: original.to_owned(),
+            mutated: mutated.to_owned(),
+            reason: "test".to_owned(),
+            confidence: 0.9,
+        }
+    }
+
+    fn to_mutation(s: MutationSuggestion) -> Mutation {
+        let suggester =
+            AiMutationSuggester::new(AiProvider::None, None, String::new(), String::new(), 10);
+        suggester
+            .suggestion_to_mutation(Path::new("lib/f.dart"), SOURCE, s)
+            .unwrap()
+    }
+
+    #[test]
+    fn two_replacements_of_one_operator_get_their_own_ids() {
+        // `>` at column 27 (1-based), replaced two different ways.
+        let to_ge = to_mutation(suggestion(27, ">", ">="));
+        let to_lt = to_mutation(suggestion(27, ">", "<"));
+
+        assert_ne!(to_ge.id, to_lt.id);
+    }
+
+    #[test]
+    fn equal_text_in_two_columns_gets_their_own_ids() {
+        // `>` at columns 27 and 36, both replaced with `>=`.
+        let first = to_mutation(suggestion(27, ">", ">="));
+        let second = to_mutation(suggestion(36, ">", ">="));
+
+        assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn ai_mutation_never_shares_an_id_with_a_rule_mutation() {
+        let ai = to_mutation(suggestion(27, ">", ">="));
+        let rule = Mutation::new(
+            PathBuf::from("lib/f.dart"),
+            ai.location.byte_start,
+            ai.location.byte_end,
+            1,
+            27,
+            ">".to_owned(),
+            ">=".to_owned(),
+            MutationOperator::Comparison,
+        );
+
+        assert_ne!(ai.id, rule.id);
+        assert!(ai.ai_suggested);
+    }
 }
